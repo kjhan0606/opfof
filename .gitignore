@@ -1,0 +1,9 @@
+# build artifacts
+opfof
+*.o
+core
+core.*
+# run outputs
+FoF_halo_cat.*
+FoF_member_particle.*
+SyncINITIAL.*
