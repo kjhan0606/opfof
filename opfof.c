@@ -1,6 +1,7 @@
 #include<stdio.h>
 #include<stdlib.h>
 #include<stddef.h>
+#include<string.h>
 #include<math.h>
 #include "mpi.h"
 #include "fof.h"
@@ -14,6 +15,19 @@ particle p;
 size_t readparticle(FoFTPtlStruct **,size_t ,char *, char);
 float fof_link = 0.2;
 float lx,ly,lz;
+
+/* runtime-configurable options (defaults reproduce the original behaviour).
+ * Set via key=value tokens after the 3 required args, e.g.
+ *   mpirun -np 16 ./opfof 1 32 O b=0.2 nmin=20 rawvel=1 perrank=1 ring=0
+ * min_num_mem replaces the old #define MinNumMem; the prefixes and velocity
+ * unit were hard-coded before. */
+int    min_num_mem = MinNumMem;   /* minimum members for a kept halo            */
+int    raw_vel     = 0;           /* 1: catalog velocity in raw code units (vscale=1) */
+int    per_rank_out= 0;           /* 1: each rank writes its own catalog (no rank-0 gather) */
+int    use_ring    = 1;           /* 1: token-ring serialized reads; 0: parallel */
+char   in_prefix[128]  = "SyncINITIAL";  /* input slab file prefix              */
+char   out_prefix[128] = "FoF";          /* output prefix: <p>_halo_cat / <p>_member_particle */
+size_t linked_cap  = 0;           /* current capacity of the `linked` scratch buffer */
 
 	float size,hubble,npower,omep,omepb,omepl,bias,smooth;
 	int nx,ny,nz,nspace;
@@ -246,15 +260,18 @@ int main(int argc,char *argv[]){
 
 
 
-	if(argc != 4) {
+	if(argc < 4) {
 		fprintf(stderr,"Error in # of arguments\n");
-		fprintf(stderr,"%%fof nstep nfile [O/N: old or new style of parameter]\n");
+		fprintf(stderr,"opfof nstep nfile <O|N> [key=value ...]\n");
+		fprintf(stderr,"  options: b= nmin= rawvel={0,1} perrank={0,1} ring={0,1} "
+				"inprefix= outprefix=\n");
 		exit(199);
 	}
 	else {
 		FILE *ffp;
 		char parafile[190];
 		double r2kineticfact,HSUB;
+		int ia;
 		nstep = atoi(argv[1]);
 		nfile = atoi(argv[2]);
 		sprintf(parafile,"params.%.5d",nstep);
@@ -262,13 +279,31 @@ int main(int argc,char *argv[]){
 			fprintf(stderr,"Error opening %s\n",parafile);
 			exit(99);
 		};
-		sprintf(&pflag,"%s",argv[3]);
+		pflag = argv[3][0];
+		/* optional key=value overrides */
+		for(ia=4; ia<argc; ia++){
+			char *eq = strchr(argv[ia],'=');
+			char *key, *val;
+			if(!eq) continue;
+			*eq = 0; key = argv[ia]; val = eq+1;
+			if(!strcmp(key,"b"))            fof_link    = atof(val);
+			else if(!strcmp(key,"nmin"))    min_num_mem = atoi(val);
+			else if(!strcmp(key,"rawvel"))  raw_vel     = atoi(val);
+			else if(!strcmp(key,"perrank")) per_rank_out= atoi(val);
+			else if(!strcmp(key,"ring"))    use_ring    = atoi(val);
+			else if(!strcmp(key,"inprefix")){ strncpy(in_prefix,val,127); in_prefix[127]=0; }
+			else if(!strcmp(key,"outprefix")){ strncpy(out_prefix,val,127); out_prefix[127]=0; }
+			else if(myid==0) fprintf(stderr,"[opfof] unknown option '%s'\n",key);
+		}
 		if(pflag == 'O')  {
+			amax = 1.0;   /* default (z=0); the original code left amax uninitialized here,
+			                 giving a garbage vscale -- read it below if the file supplies it */
 			fscanf(ffp,"%g %g",&size,&hubble);
 			fscanf(ffp,"%g %g %g %g %g %g",&npower,&omep,&omepb,&omepl,&bias,&smooth);
 			fscanf(ffp,"%d %d %d %d",&nx,&ny,&nz,&nspace);
 			fscanf(ffp,"%g %g %g",&ntree,&ntree1,&theta);
 			fscanf(ffp,"%g %g %g",&zinit,&astep,&anow);
+			if(fscanf(ffp,"%g",&amax) != 1) amax = 1.0;  /* optional 6th value: amax */
 		}
 		else if(pflag == 'N'){
 			SimParameters  read_sim_parameter_file(FILE*),simpar;
@@ -292,7 +327,7 @@ int main(int argc,char *argv[]){
 			fprintf(stderr,"Error in the N/O flag\n");
 			exit(999);
 		}
-        ny=nz=nx;
+		/* (the original forced ny=nz=nx here; removed for non-cubic boxes) */
 		a = anow;
 		fclose(ffp);
 		N3 = (size_t)(nx/nspace)*(size_t)(ny/nspace)*(size_t)(nz/nspace)/nid;
@@ -300,7 +335,8 @@ int main(int argc,char *argv[]){
 		pscale = size/nx;
 		HSUB = sqrt(omep*pow3(amax/a)+omepl+(1.-omep-omepl)*pow2(amax/a));
 		vscale = size/amax*a*a*100.*HSUB;
-           
+		if(raw_vel) vscale = 1.0;   /* output raw code-unit velocity */
+
 		fof_link = fof_link * nspace;
 		printf("%g %g\n",size,hubble);
 		printf("%g %g %g %g %g\n",npower,omep,omepl,bias,smooth);
@@ -317,7 +353,15 @@ int main(int argc,char *argv[]){
                 exit(99);
         }
 		*/
-	linked = (particle *) malloc(sizeof(particle)*MaxLinkedParticles);
+	/* `linked` scratch: sized to the per-rank particle estimate (grows if a slab
+	 * exceeds it), replacing the fixed 3.2 GB MaxLinkedParticles buffer. A halo
+	 * cannot have more members than the rank holds, so linked_cap >= np is enough. */
+	linked_cap = N3;
+	linked = (particle *) malloc(sizeof(particle)*linked_cap);
+	if(linked == NULL){
+		fprintf(stderr,"Error allocating linked %ld\n",linked_cap);
+		exit(99);
+	}
 	if((TREE = (FoFTStruct *) malloc(sizeof(FoFTStruct)*
 					N3/NODE_HAVE_PARTICLE*3)) == NULL){
                 fprintf(stderr,"Error allocating TREE\n");
@@ -326,10 +370,17 @@ int main(int argc,char *argv[]){
 	wtime = WALLCLOCK();
 	(void)WALLCLOCK();
 	box.x = box.y = box.z = 0.;
-	box.width = nx;
-	sprintf(halofile,"FoF_halo_cat.%.5d",nstep);
-	sprintf(memparticlefile,"FoF_member_particle.%.5d",nstep);
-	if(myid==0){
+	box.width = nx;                               /* tree bounding box must cover all axes */
+	if(ny > box.width) box.width = ny;
+	if(nz > box.width) box.width = nz;
+	if(per_rank_out){                             /* one output file per rank (no rank-0 gather) */
+		sprintf(halofile,"%s_halo_cat.%.5d.%.4d",out_prefix,nstep,myid);
+		sprintf(memparticlefile,"%s_member_particle.%.5d.%.4d",out_prefix,nstep,myid);
+	} else {
+		sprintf(halofile,"%s_halo_cat.%.5d",out_prefix,nstep);
+		sprintf(memparticlefile,"%s_member_particle.%.5d",out_prefix,nstep);
+	}
+	if(myid==0 || per_rank_out){                  /* create files + write the run header */
 		hfp=fopen(halofile,"w");
 		pfp=fopen(memparticlefile,"w");
 		fwrite(&size,sizeof(float),1,hfp);
@@ -345,6 +396,7 @@ int main(int argc,char *argv[]){
 		fwrite(&astep,sizeof(float),1,hfp);
 		fwrite(&anow,sizeof(float),1,hfp);
 		fclose(hfp);
+		fclose(pfp);
 	}
 	lx = nx;
 	ly = ny;
@@ -357,7 +409,7 @@ int main(int argc,char *argv[]){
 	printf("P%d has a file range %d %d\n",myid,initfile,finalfile);
 	for(nowfile=initfile;nowfile<finalfile;nowfile++){
 		char infile[190];
-		sprintf(infile,"SyncINITIAL.%.5d%.5d",nstep,nowfile);
+		sprintf(infile,"%s.%.5d%.5d",in_prefix,nstep,nowfile);
 		printf("P%d now opening %s\n",myid,infile);
 		npadd = readparticle(&ptl,np,infile,pflag);
 		np += npadd;
@@ -373,6 +425,11 @@ int main(int argc,char *argv[]){
 				ReadBottomFaceContact(ptl+np,npread,linked,src,nstep);
 				np += npread;
 			}
+		}
+		if(np > linked_cap){          /* keep the scratch buffer >= the rank's particle count */
+			linked_cap = np;
+			linked = (particle*)realloc(linked,sizeof(particle)*linked_cap);
+			if(!linked){ fprintf(stderr,"realloc linked %ld failed\n",linked_cap); exit(99); }
 		}
 		zmin = 2.E23;
 		zmax = -2.E23;
@@ -418,6 +475,13 @@ int main(int argc,char *argv[]){
 			else if(nowfile == finalfile-1){
 				WriteFinalHalo(nhalo,halobound,ptl,linked,halofile,
 						memparticlefile);
+				/* the original returned here with no MPI_Finalize; in the gather
+				 * output mode rank 0's blocking receives synchronized the exit, but
+				 * with per-rank output there is no such barrier, so ranks would exit
+				 * unsynchronized and the launcher SIGKILLs the stragglers. Barrier +
+				 * Finalize gives every mode a clean, synchronized shutdown. */
+				MPI_Barrier(MPI_COMM_WORLD);
+				MPI_Finalize();
 				return 0;
 			}
 			printf("P%d has saved isolated halos\n",myid);fflush(stdout);

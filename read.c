@@ -13,6 +13,7 @@
 READTYPE rp[MP];
 float zstart,zwidth;
 size_t np;
+extern int use_ring;   /* opfof.c: 1 = token-ring serialized reads, 0 = parallel */
 size_t  Fread(void *a,size_t b,size_t c, FILE *fp){
         char *A;
         char t1,t2,t3,t4;
@@ -55,7 +56,8 @@ size_t readparticle(FoFTPtlStruct **Bp,size_t np, char *infile, char pflag){
 	next = (myid+1+nid)%nid;
 	before = (myid-1+nid)%nid;
 	itag = 0;
-	if(myid != 0) MPI_Recv(&i,1,MPI_INT,before, itag,MPI_COMM_WORLD,&status);
+	/* token ring serializes reads (kind to a weak filesystem); use_ring=0 reads in parallel */
+	if(use_ring && myid != 0) MPI_Recv(&i,1,MPI_INT,before, itag,MPI_COMM_WORLD,&status);
 	{
 			fp=fopen(infile,"r");
 			if(pflag == 'N') {
@@ -99,6 +101,6 @@ size_t readparticle(FoFTPtlStruct **Bp,size_t np, char *infile, char pflag){
 			fflush(stdout);
 			fclose(fp);
 	}
-	if(myid != nid-1) MPI_Send(&i,1,MPI_INT,next, itag,MPI_COMM_WORLD);
+	if(use_ring && myid != nid-1) MPI_Send(&i,1,MPI_INT,next, itag,MPI_COMM_WORLD);
 	return npadd;
 }

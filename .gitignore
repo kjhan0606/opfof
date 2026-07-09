@@ -7,3 +7,7 @@ core.*
 FoF_halo_cat.*
 FoF_member_particle.*
 SyncINITIAL.*
+
+# python
+__pycache__/
+*.pyc

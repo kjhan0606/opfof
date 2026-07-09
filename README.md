@@ -23,7 +23,7 @@ Any MPI C compiler works (Intel oneAPI `mpicc`, OpenMPI `mpicc`). The old PGI
 ## Run
 
 ```sh
-mpirun -np <nid> ./opfof <nstep> <nfile> <O|N>
+mpirun -np <nid> ./opfof <nstep> <nfile> <O|N> [key=value ...]
 ```
 
 - `nstep`  integer snapshot tag; selects the parameter file `params.<nstep:05d>`
@@ -34,6 +34,25 @@ mpirun -np <nid> ./opfof <nstep> <nfile> <O|N>
 
 Rank `r` reads files `[r*nfile/nid, (r+1)*nfile/nid)`, i.e. `nfile/nid`
 consecutive z-slabs.
+
+### Options (`key=value`, optional, after the 3 required args)
+
+| key | default | meaning |
+|-----|---------|---------|
+| `b=`         | `0.2`         | linking length in units of `nspace` grid cells |
+| `nmin=`      | `15`          | minimum members for a kept halo (was the `MinNumMem` #define) |
+| `rawvel=`    | `0`           | `1` writes catalog velocity in raw code units (`vscale=1`) |
+| `perrank=`   | `0`           | `1` writes one output file per rank (no rank-0 gather); files get a `.<rank>` suffix |
+| `ring=`      | `1`           | `1` token-ring serialized reads (kind to a weak FS); `0` reads in parallel |
+| `inprefix=`  | `SyncINITIAL` | input slab file prefix |
+| `outprefix=` | `FoF`         | output prefix (`<p>_halo_cat`, `<p>_member_particle`) |
+
+Example: `mpirun -np 16 ./opfof 1 32 O b=0.2 nmin=20 perrank=1 ring=0`
+
+Pick `nid` so a slab is thicker than the largest halo: OPFoF keeps a halo on a rank
+only if its z-extent stays inside `[zmin+link, zmax-link]`, and a halo that spans a
+whole rank domain is dropped. The final stage prints a `WARNING` naming any such
+lost halo, so watch for it if you push `nid` high.
 
 ## Input files
 
@@ -94,3 +113,30 @@ A halo is kept on rank `r` only if its z-extent lies inside
 neighbouring rank (`WriteBottomFaceContact` / `ReadBottomFaceContact`), and the
 rank `0 <-> nid-1` exchange closes the periodic z boundary, so no halo is lost or
 double-counted across slabs.
+
+## Python companions (`python/`)
+
+- `opfof_io.py` -- write particles into OPFoF slab files, run it, and parse the
+  output catalog + member particles back into numpy arrays. Handles the per-rank
+  files and recomputes halo velocities from member means (bypassing the code-unit
+  `vscale`). Set `OPFOF_BIN` / `MPIRUN` env vars to point at the binary / launcher.
+- `opfof_post.py` -- spherical-overdensity masses (`M200c`, `M500c`, ...) and
+  iterative gravitational unbinding, computed from the halo centres plus the
+  particle set. These add what pure FoF lacks (SO masses, unbinding) without
+  touching the C code.
+
+## Changes from the original 2010 source
+
+- Builds on a modern MPI toolchain (Intel oneAPI / OpenMPI `mpicc`); dropped the
+  PGI `-mp` flag.
+- Runtime options (`b`, `nmin`, prefixes, `rawvel`, `perrank`, `ring`) instead of
+  recompiling; non-cubic boxes allowed (`ny=nz=nx` force removed).
+- Fixed the uninitialized `amax` in the `O` path that produced a garbage velocity
+  `vscale`; `amax` is now read (optional 6th value) or defaults to 1.
+- Per-rank parallel output and optional parallel reads (no rank-0 gather / no read
+  serialization).
+- `linked` scratch grows with the rank's particle count instead of a fixed 3.2 GB
+  (`MaxLinkedParticles`) buffer.
+- Clean synchronized shutdown (`MPI_Barrier` + `MPI_Finalize`) so per-rank output
+  does not leave stragglers to be SIGKILLed by the launcher.
+- A `WARNING` when a halo spans a full rank z-domain and is dropped (thin slabs).

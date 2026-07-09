@@ -13,6 +13,10 @@
 #define MAX(A,B) ((A)>(B) ? (A):(B))
 POSTYPE Lx2, Ly2,Lz2;
 POSTYPE Lx, Ly,Lz;
+/* runtime options defined in opfof.c */
+extern int    min_num_mem;    /* replaces the #define MinNumMem                 */
+extern int    per_rank_out;   /* 1: write halos locally per rank, no rank-0 gather */
+extern size_t linked_cap;     /* capacity of the `linked` scratch (fread chunk) */
 /* open node in periodic boundary conditions */
 enum boolean pfof_open(particle p,FoFTStruct *tree, POSTYPE fof_link){
 	POSTYPE tmpx,tmpy,tmpz; 
@@ -79,6 +83,29 @@ void WriteIsolatedHalo(size_t nhalo, HaloBound *halobound,FoFTPtlStruct *ptl,
 	MPI_Comm_size(MPI_COMM_WORLD,&nid);
 	fflush(stdout);
 
+	if(per_rank_out){          /* each rank appends to its own file; no MPI gather */
+		hfp = fopen(halofile,"a");
+		pfp = fopen(memparticlefile,"a");
+		for(j=0;j<nhalo;j++){
+			if(halobound[j].boundflag ==0){
+				ptr = halobound[j].sibling;
+				np = 0;
+				while(ptr){
+					linked[np].x = ptr->r[0]; linked[np].y = ptr->r[1]; linked[np].z = ptr->r[2];
+					linked[np].vx = ptr->rv[0]; linked[np].vy = ptr->rv[1]; linked[np].vz = ptr->rv[2];
+					linked[np].indx = ptr->indx;
+					ptr = ptr->sibling; np++;
+				}
+				if(np >= min_num_mem){
+					haloq=haloproperty(linked,np);
+					fwrite(&haloq,sizeof(HaloQ),1,hfp);
+					fwrite(linked,sizeof(particle),np,pfp);
+				}
+			}
+		}
+		fclose(hfp); fclose(pfp);
+		return;
+	}
 	if(myid==0){
 		printf("P0 is now saving isolated halo data\n");
 		hfp = fopen(halofile,"a");
@@ -98,7 +125,7 @@ void WriteIsolatedHalo(size_t nhalo, HaloBound *halobound,FoFTPtlStruct *ptl,
 					ptr = ptr->sibling;
 					np++;
 				}
-				if(np >= MinNumMem){
+				if(np >= min_num_mem){
 					haloq=haloproperty(linked,np);
 					fwrite(&haloq,sizeof(HaloQ),1,hfp);
 					fwrite(linked,sizeof(particle),np,pfp);
@@ -142,7 +169,7 @@ void WriteIsolatedHalo(size_t nhalo, HaloBound *halobound,FoFTPtlStruct *ptl,
 					ptr = ptr->sibling;
 					np++;
 				}
-				if(np >= MinNumMem){
+				if(np >= min_num_mem){
 					haloq=haloproperty(linked,np);
 					MPI_Send(&haloq,sizeof(HaloQ),MPI_BYTE,0,itag,MPI_COMM_WORLD);
 					MPI_Send(linked,sizeof(particle)*haloq.np,MPI_BYTE,0,jtag,MPI_COMM_WORLD);
@@ -165,6 +192,44 @@ void WriteFinalHalo(size_t nhalo, HaloBound *halobound,FoFTPtlStruct *ptl,
 	FoFTPtlStruct *ptr;
 	MPI_Comm_rank(MPI_COMM_WORLD,&myid);
 	MPI_Comm_size(MPI_COMM_WORLD,&nid);
+	{	/* safety net: at the final stage a halo still touching a rank z-boundary
+		   (boundflag != 0) is not written; report it so thin-slab loss is visible */
+		size_t nlost=0, mlost=0, npb;
+		for(j=0;j<nhalo;j++){
+			if(halobound[j].boundflag != 0){
+				ptr = halobound[j].sibling; npb=0;
+				while(ptr){ npb++; ptr = ptr->sibling; }
+				if(npb >= (size_t)min_num_mem){ nlost++; if(npb>mlost) mlost=npb; }
+			}
+		}
+		if(nlost)
+			fprintf(stderr,"[opfof] WARNING P%d: %ld halo(s) (max %ld members) touch a rank "
+				"z-boundary at the final stage and are NOT written -- slab too thin, "
+				"reduce n_mpi.\n", myid, nlost, mlost);
+	}
+	if(per_rank_out){          /* each rank appends to its own file; no MPI gather */
+		hfp = fopen(halofile,"a");
+		pfp = fopen(memparticlefile,"a");
+		for(j=0;j<nhalo;j++){
+			if(halobound[j].boundflag ==0){
+				ptr = halobound[j].sibling;
+				np = 0;
+				while(ptr){
+					linked[np].x = ptr->r[0]; linked[np].y = ptr->r[1]; linked[np].z = ptr->r[2];
+					linked[np].vx = ptr->rv[0]; linked[np].vy = ptr->rv[1]; linked[np].vz = ptr->rv[2];
+					linked[np].indx = ptr->indx;
+					ptr = ptr->sibling; np++;
+				}
+				if(np >= min_num_mem){
+					haloq=haloproperty(linked,np);
+					fwrite(&haloq,sizeof(HaloQ),1,hfp);
+					fwrite(linked,sizeof(particle),np,pfp);
+				}
+			}
+		}
+		fclose(hfp); fclose(pfp);
+		return;
+	}
 	if(myid==0){
 		printf("P0 is now saving final halo data\n");
 		hfp = fopen(halofile,"a");
@@ -184,7 +249,7 @@ void WriteFinalHalo(size_t nhalo, HaloBound *halobound,FoFTPtlStruct *ptl,
 					ptr = ptr->sibling;
 					np++;
 				}
-				if(np >= MinNumMem){
+				if(np >= min_num_mem){
 					haloq=haloproperty(linked,np);
 					fwrite(&haloq,sizeof(HaloQ),1,hfp);
 					fwrite(linked,sizeof(particle),np,pfp);
@@ -228,7 +293,7 @@ void WriteFinalHalo(size_t nhalo, HaloBound *halobound,FoFTPtlStruct *ptl,
 					ptr = ptr->sibling;
 					np++;
 				}
-				if(np >= MinNumMem){
+				if(np >= min_num_mem){
 					haloq=haloproperty(linked,np);
 					MPI_Send(&haloq,sizeof(HaloQ),MPI_BYTE,0,itag,MPI_COMM_WORLD);
 					MPI_Send(linked,haloq.np*sizeof(particle),MPI_BYTE,0,jtag,MPI_COMM_WORLD);
@@ -263,7 +328,7 @@ void ReadBottomFaceContact(FoFTPtlStruct *p,size_t npread, particle *linked,int 
 	for(j=0;j<nid;j++){
 		if(myid==j){
 			tmp = p;
-			while((nread=fread(linked,sizeof(particle),MaxLinkedParticles,fp)) > 0 ){
+			while((nread=fread(linked,sizeof(particle),linked_cap,fp)) > 0 ){
 				for(i=0;i<nread;i++){
 					tmp->r[0] = linked[i].x;
 					tmp->r[1] = linked[i].y;
@@ -363,7 +428,7 @@ void WriteAllHalo(size_t nhalo, HaloBound *halobound,FoFTPtlStruct *ptl,
 					ptr = ptr->sibling;
 					mp++;
 				}
-				if(mp >= MinNumMem){
+				if(mp >= min_num_mem){
 					haloq=haloproperty(linked,mp);
 					fwrite(&haloq,sizeof(HaloQ),1,hfp);
 					fwrite(linked,sizeof(particle),mp,pfp);
